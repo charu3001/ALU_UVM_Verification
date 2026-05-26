@@ -1,0 +1,472 @@
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+//-------------------------------
+// alu_seq_item
+//-------------------------------
+class alu_seq_item extends uvm_sequence_item;
+  `uvm_object_utils(alu_seq_item)
+
+  rand logic [7:0] A;
+  rand logic [7:0] B;
+  rand logic [2:0] opcode;
+  logic [7:0] result;
+  logic       carry;
+
+  constraint valid_opcode { opcode inside {[3'b000:3'b111]}; }
+  constraint edge_vals {
+    A dist {8'h00:=10, 8'hFF:=10, [8'h01:8'hFE]:=80};
+    B dist {8'h00:=10, 8'hFF:=10, [8'h01:8'hFE]:=80};
+  }
+  constraint no_underflow { (opcode==3'b001) -> (A>=B); }
+
+  function new(string name="alu_seq_item");
+    super.new(name);
+  endfunction
+
+  function string convert2string();
+    return $sformatf("A=%0h B=%0h op=%0b result=%0h carry=%0b",
+                      A,B,opcode,result,carry);
+  endfunction
+endclass
+
+//-------------------------------
+// alu_if
+//-------------------------------
+interface alu_if(input logic clk, input logic rst);
+  logic [7:0] A, B;
+  logic [2:0] opcode;
+  logic [7:0] result;
+  logic       carry;
+
+  clocking driver_cb @(posedge clk);
+    default input #1 output #1;
+    output A, B, opcode;
+  endclocking
+
+  clocking monitor_cb @(posedge clk);
+    default input #1;
+    input A, B, opcode, result, carry;
+  endclocking
+
+  modport driver_mp  (clocking driver_cb,  input clk, input rst);
+  modport monitor_mp (clocking monitor_cb, input clk, input rst);
+endinterface
+
+//-------------------------------
+// alu_driver
+//-------------------------------
+class alu_driver extends uvm_driver #(alu_seq_item);
+  `uvm_component_utils(alu_driver)
+  virtual alu_if vif;
+
+  function new(string name="alu_driver", uvm_component parent=null);
+    super.new(name,parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    if(!uvm_config_db #(virtual alu_if)::get(this,"","vif",vif))
+      `uvm_fatal("DRIVER","No virtual interface found")
+  endfunction
+
+  task run_phase(uvm_phase phase);
+    alu_seq_item item;
+    vif.driver_cb.A      <= 8'h00;
+    vif.driver_cb.B      <= 8'h00;
+    vif.driver_cb.opcode <= 3'b000;
+    @(posedge vif.clk);
+    wait(vif.rst===1'b0);
+    forever begin
+      seq_item_port.get_next_item(item);
+      @(vif.driver_cb);
+      vif.driver_cb.A      <= item.A;
+      vif.driver_cb.B      <= item.B;
+      vif.driver_cb.opcode <= item.opcode;
+      @(vif.driver_cb);
+      seq_item_port.item_done();
+    end
+  endtask
+endclass
+
+//-------------------------------
+// alu_monitor
+//-------------------------------
+class alu_monitor extends uvm_monitor;
+  `uvm_component_utils(alu_monitor)
+  virtual alu_if vif;
+  uvm_analysis_port #(alu_seq_item) analysis_port;
+
+  function new(string name="alu_monitor", uvm_component parent=null);
+    super.new(name,parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    if(!uvm_config_db #(virtual alu_if)::get(this,"","vif",vif))
+      `uvm_fatal("MONITOR","No virtual interface found")
+    analysis_port = new("analysis_port",this);
+  endfunction
+
+  task run_phase(uvm_phase phase);
+    alu_seq_item item;
+    @(posedge vif.clk);
+    wait(vif.rst===1'b0);
+    forever begin
+      @(vif.monitor_cb);
+      item        = alu_seq_item::type_id::create("item");
+      item.A      = vif.monitor_cb.A;
+      item.B      = vif.monitor_cb.B;
+      item.opcode = vif.monitor_cb.opcode;
+      item.result = vif.monitor_cb.result;
+      item.carry  = vif.monitor_cb.carry;
+      analysis_port.write(item);
+    end
+  endtask
+endclass
+
+//-------------------------------
+// alu_scoreboard
+//-------------------------------
+class alu_scoreboard extends uvm_scoreboard;
+  `uvm_component_utils(alu_scoreboard)
+  uvm_analysis_imp #(alu_seq_item, alu_scoreboard) analysis_export;
+  int pass_count=0, fail_count=0, total=0;
+
+  function new(string name="alu_scoreboard", uvm_component parent=null);
+    super.new(name,parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    analysis_export = new("analysis_export",this);
+  endfunction
+
+  function void write(alu_seq_item item);
+    logic [7:0] exp_result;
+    logic       exp_carry;
+    logic [8:0] temp;
+    total++;
+    exp_carry  = 1'b0;
+    exp_result = 8'b0;
+    case(item.opcode)
+      3'b000: begin
+        temp       = {1'b0,item.A} + {1'b0,item.B};
+        exp_result = temp[7:0];
+        exp_carry  = temp[8];
+      end
+      3'b001: begin
+        temp       = {1'b0,item.A} - {1'b0,item.B};
+        exp_result = temp[7:0];
+        exp_carry  = temp[8];
+      end
+      3'b010: exp_result = item.A & item.B;
+      3'b011: exp_result = item.A | item.B;
+      3'b100: exp_result = item.A ^ item.B;
+      3'b101: exp_result = ~item.A;
+      3'b110: exp_result = item.A << 1;
+      3'b111: exp_result = item.A >> 1;
+      default: exp_result = 8'b0;
+    endcase
+
+    if(item.result===exp_result && item.carry===exp_carry) begin
+      pass_count++;
+      `uvm_info("SB",$sformatf("PASS [%0d] op=%0b A=%0h B=%0h got=%0h",
+        total,item.opcode,item.A,item.B,item.result),UVM_MEDIUM)
+    end else begin
+      fail_count++;
+      `uvm_error("SB",$sformatf("FAIL [%0d] op=%0b A=%0h B=%0h exp=%0h got=%0h",
+        total,item.opcode,item.A,item.B,exp_result,item.result))
+    end
+  endfunction
+
+  function void report_phase(uvm_phase phase);
+    `uvm_info("SB",$sformatf(
+      "\n===============================\n  SIMULATION SUMMARY\n===============================\n  Total : %0d\n  PASS  : %0d\n  FAIL  : %0d\n===============================",
+      total,pass_count,fail_count),UVM_NONE)
+    if(fail_count==0)
+      `uvm_info("SB","ALL TESTS PASSED",UVM_NONE)
+    else
+      `uvm_error("SB","SOME TESTS FAILED")
+  endfunction
+endclass
+
+//-------------------------------
+// alu_coverage
+//-------------------------------
+class alu_coverage extends uvm_component;
+  `uvm_component_utils(alu_coverage)
+
+  uvm_analysis_imp #(alu_seq_item, alu_coverage) analysis_export;
+  int sample_count = 0;
+
+  logic [2:0] cov_opcode;
+  logic [7:0] cov_A;
+  logic [7:0] cov_B;
+
+  covergroup alu_cg @(analysis_export);
+    cp_opcode: coverpoint cov_opcode {
+      bins add  = {3'b000};
+      bins sub  = {3'b001};
+      bins and_ = {3'b010};
+      bins or_  = {3'b011};
+      bins xor_ = {3'b100};
+      bins not_ = {3'b101};
+      bins shl  = {3'b110};
+      bins shr  = {3'b111};
+    }
+    cp_A: coverpoint cov_A {
+      bins zero    = {8'h00};
+      bins max_val = {8'hFF};
+      bins others  = default;
+    }
+    cp_B: coverpoint cov_B {
+      bins zero    = {8'h00};
+      bins max_val = {8'hFF};
+      bins others  = default;
+    }
+    cx_op_A: cross cp_opcode, cp_A;
+  endgroup
+
+  // Manual backup tracking
+  int opcode_hits[8];
+  bit a_zero_hit, a_max_hit;
+  bit b_zero_hit, b_max_hit;
+
+  function new(string name="alu_coverage", uvm_component parent=null);
+    super.new(name, parent);
+    alu_cg = new();
+    foreach(opcode_hits[i]) opcode_hits[i] = 0;
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    analysis_export = new("analysis_export", this);
+  endfunction
+
+  function void write(alu_seq_item t);
+    // Update coverage variables
+    cov_opcode = t.opcode;
+    cov_A      = t.A;
+    cov_B      = t.B;
+
+    // Sample covergroup
+    alu_cg.sample();
+    sample_count++;
+
+    // Manual tracking as backup
+    opcode_hits[t.opcode]++;
+    if(t.A == 8'h00) a_zero_hit = 1;
+    if(t.A == 8'hFF) a_max_hit  = 1;
+    if(t.B == 8'h00) b_zero_hit = 1;
+    if(t.B == 8'hFF) b_max_hit  = 1;
+  endfunction
+
+  function void report_phase(uvm_phase phase);
+    int covered = 0;
+    real cg_coverage;
+    real manual_coverage;
+    string op_names[8] = '{"ADD","SUB","AND","OR ","XOR","NOT","SHL","SHR"};
+
+    // Try getting covergroup coverage
+    cg_coverage = alu_cg.get_coverage();
+
+    // Calculate manual coverage
+    for(int i=0; i<8; i++)
+      if(opcode_hits[i] > 0) covered++;
+    manual_coverage = (real'(covered) / 8.0) * 100.0;
+
+    `uvm_info("COV","",UVM_NONE)
+    `uvm_info("COV","===================================",UVM_NONE)
+    `uvm_info("COV","     FUNCTIONAL COVERAGE REPORT    ",UVM_NONE)
+    `uvm_info("COV","===================================",UVM_NONE)
+    `uvm_info("COV",$sformatf("  Total samples : %0d", sample_count),UVM_NONE)
+    `uvm_info("COV",$sformatf("  Covergroup    : %0.2f%%", cg_coverage),UVM_NONE)
+    `uvm_info("COV",$sformatf("  Opcode cov    : %0.2f%%", manual_coverage),UVM_NONE)
+    `uvm_info("COV","-----------------------------------",UVM_NONE)
+    `uvm_info("COV","  OPCODE BREAKDOWN:",UVM_NONE)
+
+    for(int i=0; i<8; i++)
+      `uvm_info("COV",$sformatf("  [%0b] %-3s : %3d hits | %s",
+        i, op_names[i], opcode_hits[i],
+        (opcode_hits[i]>0) ? "COVERED" : "MISSED!"), UVM_NONE)
+
+    `uvm_info("COV","-----------------------------------",UVM_NONE)
+    `uvm_info("COV",$sformatf("  A=0x00 : %s", a_zero_hit ? "HIT" : "MISSED"),UVM_NONE)
+    `uvm_info("COV",$sformatf("  A=0xFF : %s", a_max_hit  ? "HIT" : "MISSED"),UVM_NONE)
+    `uvm_info("COV",$sformatf("  B=0x00 : %s", b_zero_hit ? "HIT" : "MISSED"),UVM_NONE)
+    `uvm_info("COV",$sformatf("  B=0xFF : %s", b_max_hit  ? "HIT" : "MISSED"),UVM_NONE)
+    `uvm_info("COV","===================================",UVM_NONE)
+  endfunction
+
+endclass
+//-------------------------------
+// alu_sequence
+//-------------------------------
+class alu_rand_sequence extends uvm_sequence #(alu_seq_item);
+  `uvm_object_utils(alu_rand_sequence)
+  function new(string name="alu_rand_sequence");
+    super.new(name);
+  endfunction
+  task body();
+    alu_seq_item item;
+    repeat(50) begin
+      item = alu_seq_item::type_id::create("item");
+      start_item(item);
+      if(!item.randomize())
+        `uvm_fatal("SEQ","Randomization failed")
+      finish_item(item);
+    end
+  endtask
+endclass
+
+class alu_directed_sequence extends uvm_sequence #(alu_seq_item);
+  `uvm_object_utils(alu_directed_sequence)
+  function new(string name="alu_directed_sequence");
+    super.new(name);
+  endfunction
+
+  task send(logic [7:0] a, b, logic [2:0] op);
+    alu_seq_item item;
+    item = alu_seq_item::type_id::create("item");
+    start_item(item);
+    item.A=a; item.B=b; item.opcode=op;
+    finish_item(item);
+  endtask
+
+  task body();
+    send(8'hAA, 8'h55, 3'b000);
+    send(8'hFF, 8'h0F, 3'b001);
+    send(8'hF0, 8'h0F, 3'b010);
+    send(8'hF0, 8'h0F, 3'b011);
+    send(8'hFF, 8'hFF, 3'b100);
+    send(8'hAA, 8'h00, 3'b101);
+    send(8'h01, 8'h00, 3'b110);
+    send(8'h80, 8'h00, 3'b111);
+    send(8'h00, 8'h00, 3'b000);
+    send(8'hFF, 8'hFF, 3'b000);
+    send(8'hFF, 8'h00, 3'b101);
+    send(8'h00, 8'h00, 3'b101);
+  endtask
+endclass
+
+//-------------------------------
+// alu_agent
+//-------------------------------
+class alu_agent extends uvm_agent;
+  `uvm_component_utils(alu_agent)
+  alu_driver    driver;
+  alu_monitor   monitor;
+  uvm_sequencer #(alu_seq_item) sequencer;
+  uvm_analysis_port #(alu_seq_item) analysis_port;
+
+  function new(string name="alu_agent", uvm_component parent=null);
+    super.new(name,parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    driver    = alu_driver::type_id::create("driver",this);
+    monitor   = alu_monitor::type_id::create("monitor",this);
+    sequencer = uvm_sequencer#(alu_seq_item)::type_id::create("sequencer",this);
+    analysis_port = new("analysis_port",this);
+  endfunction
+
+  function void connect_phase(uvm_phase phase);
+    driver.seq_item_port.connect(sequencer.seq_item_export);
+    monitor.analysis_port.connect(analysis_port);
+  endfunction
+endclass
+
+//-------------------------------
+// alu_env
+//-------------------------------
+class alu_env extends uvm_env;
+  `uvm_component_utils(alu_env)
+  alu_agent      agent;
+  alu_scoreboard scoreboard;
+  alu_coverage   coverage;
+
+  function new(string name="alu_env", uvm_component parent=null);
+    super.new(name,parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    agent      = alu_agent::type_id::create("agent",this);
+    scoreboard = alu_scoreboard::type_id::create("scoreboard",this);
+    coverage   = alu_coverage::type_id::create("coverage",this);
+  endfunction
+
+  function void connect_phase(uvm_phase phase);
+    agent.analysis_port.connect(scoreboard.analysis_export);
+    agent.analysis_port.connect(coverage.analysis_export);
+  endfunction
+endclass
+
+//-------------------------------
+// alu_test
+//-------------------------------
+class alu_test extends uvm_test;
+  `uvm_component_utils(alu_test)
+  alu_env env;
+
+  function new(string name="alu_test", uvm_component parent=null);
+    super.new(name,parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    env = alu_env::type_id::create("env",this);
+  endfunction
+
+  task run_phase(uvm_phase phase);
+    alu_directed_sequence directed_seq;
+    alu_rand_sequence     rand_seq;
+    phase.raise_objection(this);
+    `uvm_info("TEST","Starting directed sequence",UVM_NONE)
+    directed_seq = alu_directed_sequence::type_id::create("directed_seq");
+    directed_seq.start(env.agent.sequencer);
+    `uvm_info("TEST","Starting random sequence",UVM_NONE)
+    rand_seq = alu_rand_sequence::type_id::create("rand_seq");
+    rand_seq.start(env.agent.sequencer);
+    `uvm_info("TEST","All sequences complete",UVM_NONE)
+    phase.drop_objection(this);
+  endtask
+endclass
+
+//-------------------------------
+// tb_top
+//-------------------------------
+module tb_top;
+  logic clk, rst;
+
+  initial clk = 0;
+  always #5 clk = ~clk;
+
+  initial begin
+    rst = 1;
+    repeat(5) @(posedge clk);
+    rst = 0;
+  end
+
+  alu_if dut_if(.clk(clk), .rst(rst));
+
+  alu_8bit dut(
+    .A      (dut_if.A),
+    .B      (dut_if.B),
+    .opcode (dut_if.opcode),
+    .result (dut_if.result),
+    .carry  (dut_if.carry)
+  );
+
+  initial begin
+    uvm_config_db #(virtual alu_if)::set(null,"uvm_test_top.*","vif",dut_if);
+    run_test("alu_test");
+  end
+
+  initial begin
+    #10000;
+    `uvm_fatal("TIMEOUT","Simulation exceeded 10000ns")
+  end
+endmodule
